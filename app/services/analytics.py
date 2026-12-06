@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -11,8 +12,17 @@ from sqlalchemy.orm import Session
 from app.models import Dataset
 
 
+@lru_cache(maxsize=16)
+def _table_names(bind: Any) -> frozenset[str]:
+    return frozenset(inspect(bind).get_table_names())
+
+
+def _has_table(db: Session, table_name: str) -> bool:
+    return table_name in _table_names(db.get_bind())
+
+
 def _has_order_fact(db: Session) -> bool:
-    return inspect(db.get_bind()).has_table("olist_order_fact")
+    return _has_table(db, "olist_order_fact")
 
 
 def _date_value(value: Any) -> date:
@@ -21,6 +31,10 @@ def _date_value(value: Any) -> date:
     if isinstance(value, str):
         return datetime.fromisoformat(value).date()
     return value
+
+
+def _iso_value(value: Any) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
 def _bounds(db: Session, dataset_id: str, days: int) -> dict[str, Any]:
@@ -81,7 +95,47 @@ def overall_kpis(
     db: Session,
     dataset_id: str,
     days: int = 90,
+    *,
+    prefer_snapshot: bool = True,
 ) -> dict[str, Any]:
+    if (
+        prefer_snapshot
+        and _has_table(db, "olist_kpi_snapshot")
+    ):
+        snapshot = db.execute(
+            text(
+                """
+                SELECT *
+                FROM olist_kpi_snapshot
+                WHERE dataset_id = :dataset_id AND days = :days
+                """
+            ),
+            {"dataset_id": dataset_id, "days": days},
+        ).mappings().one_or_none()
+        if snapshot is not None:
+            previous_gmv = float(snapshot["previous_gmv"] or 0)
+            current_gmv = float(snapshot["current_gmv"] or 0)
+            orders = int(snapshot["orders"] or 0)
+            return {
+                "gmv": current_gmv,
+                "previous_gmv": previous_gmv,
+                "growth_rate": (
+                    current_gmv / previous_gmv - 1
+                    if previous_gmv
+                    else 0
+                ),
+                "orders": orders,
+                "aov": current_gmv / orders if orders else 0,
+                "active_sellers": int(snapshot["active_sellers"] or 0),
+                "active_products": int(snapshot["active_products"] or 0),
+                "avg_review": float(snapshot["avg_review"] or 0),
+                "late_delivery_rate": float(
+                    snapshot["late_delivery_rate"] or 0
+                ),
+                "days": days,
+                "period_start": _iso_value(snapshot["period_start"]),
+                "period_end": _iso_value(snapshot["period_end"]),
+            }
     bounds = _bounds(db, dataset_id, days)
     if _has_order_fact(db):
         result = db.execute(
@@ -234,7 +288,63 @@ def category_opportunities(
     db: Session,
     dataset_id: str,
     days: int = 90,
+    *,
+    prefer_snapshot: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
+    if (
+        prefer_snapshot
+        and _has_table(db, "olist_category_snapshot")
+        and _has_table(db, "olist_kpi_snapshot")
+    ):
+        snapshot_sql = text(
+            """
+            SELECT
+              category,
+              current_gmv,
+              previous_gmv,
+              current_orders,
+              current_sellers,
+              current_freight,
+              avg_price,
+              avg_review,
+              growth_rate,
+              seller_density,
+              freight_ratio,
+              growth_score,
+              demand_score,
+              low_density_score,
+              review_score,
+              low_freight_score,
+              opportunity_score
+            FROM olist_category_snapshot
+            WHERE dataset_id = :dataset_id AND days = :days
+            ORDER BY opportunity_score DESC
+            """
+        )
+        frame = pd.read_sql(
+            snapshot_sql,
+            db.connection(),
+            params={"dataset_id": dataset_id, "days": days},
+        )
+        if not frame.empty:
+            period = db.execute(
+                text(
+                    """
+                    SELECT period_start, period_end
+                    FROM olist_kpi_snapshot
+                    WHERE dataset_id = :dataset_id AND days = :days
+                    """
+                ),
+                {"dataset_id": dataset_id, "days": days},
+            ).mappings().one()
+            return frame, {
+                "sql": str(snapshot_sql),
+                "categories": len(frame),
+                "days": days,
+                "min_current_orders": 50,
+                "period_start": _iso_value(period["period_start"]),
+                "period_end": _iso_value(period["period_end"]),
+            }
     bounds = _bounds(db, dataset_id, days)
     use_fact = _has_order_fact(db)
     if use_fact:
@@ -427,13 +537,48 @@ def product_opportunities(
     categories: list[str],
     days: int = 90,
     limit: int = 12,
+    *,
+    prefer_snapshot: bool = True,
 ) -> tuple[pd.DataFrame, str]:
     if not categories:
         return pd.DataFrame(), ""
-    bounds = _bounds(db, dataset_id, days)
     placeholders = ", ".join(
         f":category_{index}" for index in range(len(categories))
     )
+    if prefer_snapshot and _has_table(db, "olist_product_snapshot"):
+        sql = text(
+            f"""
+            SELECT
+              product_id,
+              category,
+              revenue,
+              orders,
+              sellers,
+              avg_price,
+              avg_freight,
+              avg_photos,
+              avg_review,
+              freight_ratio
+            FROM olist_product_snapshot
+            WHERE dataset_id = :dataset_id
+              AND days = :days
+              AND category IN ({placeholders})
+            ORDER BY revenue DESC
+            LIMIT {int(limit)}
+            """
+        )
+        params = {
+            "dataset_id": dataset_id,
+            "days": days,
+            **{
+                f"category_{index}": category
+                for index, category in enumerate(categories)
+            },
+        }
+        frame = pd.read_sql(sql, db.connection(), params=params)
+        if not frame.empty:
+            return frame, str(sql)
+    bounds = _bounds(db, dataset_id, days)
     if _has_order_fact(db):
         sql = text(
             f"""
@@ -517,7 +662,26 @@ def daily_trend(
     db: Session,
     dataset_id: str,
     days: int = 180,
+    *,
+    prefer_snapshot: bool = True,
 ) -> pd.DataFrame:
+    if prefer_snapshot and _has_table(db, "olist_daily_snapshot"):
+        sql = text(
+            """
+            SELECT metric_date, gmv, orders
+            FROM olist_daily_snapshot
+            WHERE dataset_id = :dataset_id AND days = :days
+            ORDER BY metric_date
+            """
+        )
+        frame = pd.read_sql(
+            sql,
+            db.connection(),
+            params={"dataset_id": dataset_id, "days": days},
+        )
+        if not frame.empty:
+            frame["metric_date"] = pd.to_datetime(frame["metric_date"])
+            return frame
     bounds = _bounds(db, dataset_id, days)
     if _has_order_fact(db):
         sql = text(

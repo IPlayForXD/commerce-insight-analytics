@@ -404,7 +404,6 @@ class GenericAgentService:
             run.plan = plan
             run.planner_mode = plan["planner"]
             run.status = "running"
-            self.db.commit()
             for sequence, step in enumerate(plan["steps"], start=1):
                 started = time.perf_counter()
                 call = AgentToolCall(
@@ -415,18 +414,34 @@ class GenericAgentService:
                     input_data={"purpose": step.get("purpose", "")},
                 )
                 self.db.add(call)
-                self.db.commit()
                 try:
                     output = tool_runner.execute(step["tool"])
                     call.status = "completed"
                     call.output_data = json_safe(output)
                     call.duration_ms = (time.perf_counter() - started) * 1000
-                    self.db.commit()
                 except Exception as exc:
-                    call.status = "failed"
-                    call.error = str(exc)
-                    call.duration_ms = (time.perf_counter() - started) * 1000
-                    self.db.commit()
+                    duration_ms = (time.perf_counter() - started) * 1000
+                    error_text = str(exc)
+                    self.db.rollback()
+                    failed_run = self.db.get(AgentRun, run.id)
+                    if failed_run is not None:
+                        failed_run.status = "failed"
+                        failed_run.error = traceback.format_exc(limit=8)
+                        failed_run.finished_at = utcnow()
+                        self.db.add(
+                            AgentToolCall(
+                                run_id=run.id,
+                                sequence=sequence,
+                                tool_name=step["tool"],
+                                status="failed",
+                                input_data={
+                                    "purpose": step.get("purpose", "")
+                                },
+                                error=error_text,
+                                duration_ms=duration_ms,
+                            )
+                        )
+                        self.db.commit()
                     raise
             run.status = "completed"
             run.summary = context.summary
@@ -454,12 +469,14 @@ class GenericAgentService:
                     )
                 )
             self.db.commit()
-            self.db.refresh(run)
             return run
         except Exception:
-            run.status = "failed"
-            run.error = traceback.format_exc(limit=8)
-            run.finished_at = utcnow()
-            self.db.commit()
+            self.db.rollback()
+            failed_run = self.db.get(AgentRun, run.id)
+            if failed_run is not None:
+                failed_run.status = "failed"
+                failed_run.error = traceback.format_exc(limit=8)
+                failed_run.finished_at = utcnow()
+                self.db.commit()
             raise
 

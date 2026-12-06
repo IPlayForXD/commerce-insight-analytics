@@ -135,3 +135,125 @@ def test_denormalized_fact_table_queries(tmp_path: Path) -> None:
     assert len(products) == 3
     assert "FROM olist_order_fact" in sql
     assert len(trend) == 30
+
+
+def test_precomputed_snapshot_queries_skip_remote_scans(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'snapshot.db'}")
+    dataset_id = "snapshot-fixture"
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE olist_kpi_snapshot (
+                  dataset_id TEXT, days INTEGER, period_start DATETIME,
+                  period_end DATETIME, current_gmv REAL,
+                  previous_gmv REAL, orders INTEGER,
+                  active_sellers INTEGER, active_products INTEGER,
+                  avg_review REAL, late_delivery_rate REAL
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TABLE olist_category_snapshot (
+                  dataset_id TEXT, days INTEGER, category TEXT,
+                  current_gmv REAL, previous_gmv REAL,
+                  current_orders INTEGER, current_sellers INTEGER,
+                  current_freight REAL, avg_price REAL, avg_review REAL,
+                  growth_rate REAL, seller_density REAL,
+                  freight_ratio REAL, growth_score REAL,
+                  demand_score REAL, low_density_score REAL,
+                  review_score REAL, low_freight_score REAL,
+                  opportunity_score REAL
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TABLE olist_product_snapshot (
+                  dataset_id TEXT, days INTEGER, product_id TEXT,
+                  category TEXT, revenue REAL, orders INTEGER,
+                  sellers INTEGER, avg_price REAL, avg_freight REAL,
+                  avg_photos REAL, avg_review REAL, freight_ratio REAL
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TABLE olist_daily_snapshot (
+                  dataset_id TEXT, days INTEGER, metric_date DATE,
+                  gmv REAL, orders INTEGER
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO olist_kpi_snapshot VALUES (
+                  :dataset_id, 90, :start, :end, 1000, 800, 10, 4, 8,
+                  4.5, 0.05
+                )
+                """
+            ),
+            {
+                "dataset_id": dataset_id,
+                "start": datetime(2025, 1, 1),
+                "end": datetime(2025, 3, 31),
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO olist_category_snapshot VALUES (
+                  :dataset_id, 90, 'A', 1000, 800, 10, 4, 100, 100,
+                  4.5, 0.25, 0.4, 0.1, 1, 1, 0.8, 0.9, 0.7, 0.88
+                )
+                """
+            ),
+            {"dataset_id": dataset_id},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO olist_product_snapshot VALUES (
+                  :dataset_id, 90, 'P1', 'A', 1000, 10, 4, 100, 10,
+                  2, 4.5, 0.1
+                )
+                """
+            ),
+            {"dataset_id": dataset_id},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO olist_daily_snapshot VALUES
+                  (:dataset_id, 180, '2025-01-01', 100, 1),
+                  (:dataset_id, 180, '2025-01-02', 120, 2)
+                """
+            ),
+            {"dataset_id": dataset_id},
+        )
+
+    with Session(engine) as db:
+        kpis = overall_kpis(db, dataset_id, days=90)
+        categories, metadata = category_opportunities(db, dataset_id, days=90)
+        products, sql = product_opportunities(
+            db, dataset_id, ["A"], days=90
+        )
+        trend = daily_trend(db, dataset_id, days=180)
+
+    assert kpis["gmv"] == 1000
+    assert metadata["period_end"].startswith("2025-03-31")
+    assert categories.iloc[0]["category"] == "A"
+    assert products.iloc[0]["product_id"] == "P1"
+    assert "FROM olist_product_snapshot" in sql
+    assert len(trend) == 2
