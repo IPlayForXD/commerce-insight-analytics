@@ -31,7 +31,7 @@ GENERIC_TOOLS = {
     "calculate_overview": "计算数据行数、核心数值指标、空值率、异常值和日期范围。",
     "analyze_trend": "按时间字段计算月度趋势和最近一个月变化。",
     "analyze_breakdown": "按类目、商品、地区、渠道或客户维度拆解核心数值指标。",
-    "train_forecast": "训练小型时间序列模型，按数据长度自动选择日/周/月粒度并回测。",
+    "train_forecast": "训练小型时间序列模型，长历史优先周度，执行基线比较、滚动验证和独立留出测试。",
     "generate_insights": "基于真实统计结果生成中文分析结论，不得编造数字。",
     "export_report": "导出 HTML、Excel、CSV 和 JSON 报告。",
 }
@@ -233,6 +233,14 @@ class GenericTools:
             "rmse": forecast["rmse"],
             "r2": forecast["r2"],
             "wape": forecast["wape"],
+            "frequency": forecast["frequency"],
+            "validation_folds": forecast["validation_folds"],
+            "holdout_periods": forecast["holdout_periods"],
+            "best_baseline_name": forecast["best_baseline_name"],
+            "best_baseline_wape": forecast["best_baseline_wape"],
+            "improvement_over_baseline": forecast[
+                "improvement_over_baseline"
+            ],
             "horizon_days": forecast["horizon_days"],
         }
 
@@ -254,8 +262,10 @@ class GenericTools:
             )
         if self.context.forecast:
             fallback += (
-                f"预测模型回测 WAPE 为 "
+                f"预测模型在独立留出窗口的 WAPE 为 "
                 f"{self.context.forecast['wape'] * 100:.1f}%，"
+                f"最佳简单基线为 "
+                f"{self.context.forecast['best_baseline_wape'] * 100:.1f}%；"
                 f"未来 {self.context.forecast['horizon_days']} 天预测已生成。"
             )
         if self.llm.enabled:
@@ -268,7 +278,19 @@ class GenericTools:
                         "trend": self.context.trend_summary,
                         "forecast_metrics": {
                             key: self.context.forecast.get(key)
-                            for key in ("model_name", "mae", "rmse", "r2", "wape")
+                            for key in (
+                                "model_name",
+                                "frequency",
+                                "validation_folds",
+                                "holdout_periods",
+                                "mae",
+                                "rmse",
+                                "r2",
+                                "wape",
+                                "best_baseline_name",
+                                "best_baseline_wape",
+                                "improvement_over_baseline",
+                            )
                         },
                         "breakdown": records(self.context.breakdown.head(20)),
                     },

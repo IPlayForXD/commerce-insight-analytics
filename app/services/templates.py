@@ -84,7 +84,7 @@ ANALYSIS_TEMPLATES: dict[str, dict[str, dict[str, Any]]] = {
         },
         "sales_forecast": {
             "label": "销售额预测建模",
-            "description": "训练小型时间序列模型，按数据长度选择日/周/月粒度并预测。",
+            "description": "长历史优先使用周度数据，比较简单基线和模型，滚动验证后独立留出测试。",
             "task": "训练销售额预测模型，评估回测误差并生成未来预测。",
             "tools": [
                 "profile_dataset",

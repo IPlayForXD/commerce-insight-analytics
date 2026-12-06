@@ -283,6 +283,12 @@ quality = (result.get("profile") or {}).get("quality") or {}
 
 if result.get("mode") == "generic":
     columns = pd.DataFrame(result.get("columns") or [])
+    for column in columns.select_dtypes(include=["object"]).columns:
+        columns[column] = columns[column].map(
+            lambda value: (
+                "" if value is None or value is pd.NA else str(value)
+            )
+        )
     breakdown = pd.DataFrame(result.get("breakdown") or [])
     mapping_rows = [
         {
@@ -367,28 +373,134 @@ if result.get("mode") == "generic":
         if not forecast:
             st.info("当前模板未运行预测模型，请选择“销售额预测建模”模板。")
         else:
+            model_labels = {
+                "trend_month_ridge": "趋势 Ridge",
+                "ridge_all_features": "全特征 Ridge",
+                "moving_average_4": "4 周移动平均",
+                "moving_average_7": "7 日移动平均",
+                "seasonal_naive_7": "7 日季节朴素",
+                "seasonal_naive_52": "去年同周",
+                "seasonal_naive_4": "4 周季节朴素",
+                "random_forest": "随机森林",
+                "hist_gradient_boosting": "渐变提升",
+            }
+            selected_model = forecast.get("model_name", "-")
             forecast_metrics = st.columns(5)
-            forecast_metrics[0].metric("模型", forecast.get("model_name", "-"))
+            forecast_metrics[0].metric(
+                "模型", model_labels.get(selected_model, selected_model)
+            )
             forecast_metrics[1].metric(
-                "WAPE", f"{float(forecast.get('wape') or 0) * 100:.1f}%"
+                "留出测试 WAPE",
+                f"{float(forecast.get('wape') or 0) * 100:.1f}%",
             )
             forecast_metrics[2].metric(
-                "RMSE", f"{float(forecast.get('rmse') or 0):,.2f}"
+                "最佳基线 WAPE",
+                f"{float(forecast.get('best_baseline_wape') or 0) * 100:.1f}%",
             )
             forecast_metrics[3].metric(
-                "R²", f"{float(forecast.get('r2') or 0):.3f}"
+                "留出测试 R²", f"{float(forecast.get('r2') or 0):.3f}"
             )
             forecast_metrics[4].metric(
-                "预测跨度", f"{int(forecast.get('horizon_days') or 0)} 天"
+                "滚动验证",
+                f"{int(forecast.get('validation_folds') or 0)} 折",
             )
             st.caption(
                 f"粒度：{forecast.get('frequency', '-')} · "
                 f"训练周期：{forecast.get('training_periods', '-')} · "
-                f"MAE：{float(forecast.get('mae') or 0):,.2f}"
+                f"独立留出：{forecast.get('holdout_periods', '-')} 个周期 · "
+                f"MAE：{float(forecast.get('mae') or 0):,.2f} · "
+                f"预测跨度：{int(forecast.get('horizon_days') or 0)} 天"
             )
-            if forecast.get("candidate_scores"):
-                with st.expander("候选模型回测对比"):
-                    st.json(forecast["candidate_scores"], expanded=True)
+            st.info(
+                f"{forecast.get('validation_method', '')}。"
+                f"选择规则：{forecast.get('selection_policy', '')}。"
+                f"本次结果：{forecast.get('selection_reason', '')}。",
+                title="评估口径",
+            )
+            candidate_details = forecast.get("candidate_details") or []
+            if candidate_details:
+                candidate_frame = pd.DataFrame(candidate_details)
+                candidate_frame = candidate_frame[
+                    [
+                        "name",
+                        "kind",
+                        "complexity",
+                        "wape",
+                        "holdout_wape",
+                        "selected",
+                    ]
+                ].rename(
+                    columns={
+                        "name": "候选模型",
+                        "kind": "类型",
+                        "complexity": "复杂度",
+                        "wape": "滚动验证 WAPE",
+                        "holdout_wape": "独立留出 WAPE",
+                        "selected": "最终选择",
+                    }
+                )
+                for column in ("滚动验证 WAPE", "独立留出 WAPE"):
+                    candidate_frame[column] = candidate_frame[column].map(
+                        lambda value: (
+                            f"{float(value) * 100:.1f}%"
+                            if pd.notna(value)
+                            else "-"
+                        )
+                    )
+                st.dataframe(
+                    candidate_frame,
+                    hide_index=True,
+                    alt="候选模型滚动验证与独立留出测试误差对比",
+                )
+            backtest_frame = pd.DataFrame(forecast.get("backtest") or [])
+            baseline_backtest = pd.DataFrame(
+                forecast.get("baseline_backtest") or []
+            )
+            if not backtest_frame.empty and not baseline_backtest.empty:
+                backtest_frame = backtest_frame.merge(
+                    baseline_backtest[
+                        ["date", "prediction"]
+                    ].rename(columns={"prediction": "baseline"}),
+                    on="date",
+                    how="left",
+                )
+                with st.expander("独立留出测试明细"):
+                    st.echarts_chart(
+                        {
+                            "tooltip": {"trigger": "axis"},
+                            "legend": {},
+                            "dataset": {"source": backtest_frame},
+                            "xAxis": {"type": "time"},
+                            "yAxis": {"type": "value"},
+                            "series": [
+                                {
+                                    "type": "line",
+                                    "name": "实际值",
+                                    "encode": {"x": "date", "y": "actual"},
+                                },
+                                {
+                                    "type": "line",
+                                    "name": "选中模型",
+                                    "encode": {
+                                        "x": "date",
+                                        "y": "prediction",
+                                    },
+                                },
+                                {
+                                    "type": "line",
+                                    "name": "最佳基线",
+                                    "lineStyle": {"type": "dashed"},
+                                    "encode": {"x": "date", "y": "baseline"},
+                                },
+                            ],
+                        },
+                        alt="独立留出窗口中实际值、选中模型和最佳基线的对比",
+                    )
+                    st.dataframe(
+                        backtest_frame,
+                        hide_index=True,
+                        alt="独立留出窗口的实际值、模型预测和基线预测明细",
+                    )
             forecast_frame = pd.DataFrame(forecast.get("forecast") or [])
             if not forecast_frame.empty:
                 st.echarts_chart(

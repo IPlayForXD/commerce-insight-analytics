@@ -4,6 +4,7 @@ import path from "node:path";
 const edgePath =
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const output = path.resolve("docs/ui-forecast.png");
+const appUrl = process.env.APP_URL ?? "http://127.0.0.1:8510";
 
 const browser = await chromium.launch({
   executablePath: edgePath,
@@ -13,7 +14,7 @@ const page = await browser.newPage({
   viewport: { width: 1440, height: 1200 },
   deviceScaleFactor: 1,
 });
-await page.goto("http://127.0.0.1:8510", {
+await page.goto(appUrl, {
   waitUntil: "domcontentloaded",
   timeout: 60000,
 });

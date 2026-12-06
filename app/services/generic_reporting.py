@@ -46,6 +46,12 @@ def export_generic_reports(
             pd.DataFrame(forecast.get("backtest") or []).to_excel(
                 writer, index=False, sheet_name="模型回测"
             )
+            pd.DataFrame(
+                forecast.get("baseline_backtest") or []
+            ).to_excel(writer, index=False, sheet_name="基线回测")
+            pd.DataFrame(
+                forecast.get("candidate_details") or []
+            ).to_excel(writer, index=False, sheet_name="候选模型")
     artifacts.append(excel_path)
     json_path = output_dir / "generic_analysis.json"
     json_path.write_text(
@@ -102,7 +108,7 @@ th{{color:var(--mint)}}@media(max-width:720px){{.cards{{grid-template-columns:1f
 <h2>字段画像</h2>{_table_html(columns, 30)}
 <h2>维度分析</h2>{_table_html(breakdown, 30)}
 <h2>预测模型</h2>
-{_table_html(pd.DataFrame([{"指标": "模型", "值": forecast.get("model_name")}, {"指标": "WAPE", "值": forecast.get("wape")}, {"指标": "RMSE", "值": forecast.get("rmse")}])) if forecast else "<p>本次模板未运行预测模型。</p>"}
+{_table_html(pd.DataFrame([{"指标": "模型", "值": forecast.get("model_name")}, {"指标": "粒度", "值": forecast.get("frequency")}, {"指标": "滚动验证折数", "值": forecast.get("validation_folds")}, {"指标": "独立留出周期", "值": forecast.get("holdout_periods")}, {"指标": "独立留出 WAPE", "值": f"{float(forecast.get('wape') or 0) * 100:.1f}%"}, {"指标": "最佳基线", "值": forecast.get("best_baseline_name")}, {"指标": "最佳基线 WAPE", "值": f"{float(forecast.get('best_baseline_wape') or 0) * 100:.1f}%"}, {"指标": "相对基线改善", "值": f"{float(forecast.get('improvement_over_baseline') or 0) * 100:.1f}%"}, {"指标": "RMSE", "值": forecast.get("rmse")}])) if forecast else "<p>本次模板未运行预测模型。</p>"}
 </main></body></html>"""
     html_path = output_dir / "generic_analysis_report.html"
     html_path.write_text(html, encoding="utf-8")

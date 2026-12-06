@@ -66,6 +66,19 @@ def test_generic_csv_upload_and_analysis() -> None:
         forecast = forecast_response.json()["result"]["forecast"]
         assert forecast["model_name"]
         assert forecast["candidate_scores"]
+        assert forecast["best_baseline_name"].startswith(
+            ("seasonal_naive_", "moving_average_")
+        )
+        assert forecast["validation_folds"] >= 4
+        assert forecast["holdout_periods"] >= 6
+        assert len(forecast["backtest"]) == forecast["holdout_periods"]
+        assert len(forecast["baseline_backtest"]) == forecast[
+            "holdout_periods"
+        ]
+        assert all(
+            item["name"] != "random_forest"
+            for item in forecast["candidate_details"]
+        )
         assert forecast["horizon_days"] == 30
         assert len(forecast["forecast"]) == 30
         assert 0 <= forecast["wape"] < 10

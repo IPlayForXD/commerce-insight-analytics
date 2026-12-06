@@ -29,7 +29,7 @@ app.py
 DATABASE_URL=<Neon connection string>
 DEEPSEEK_API_KEY=<DeepSeek key>
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEMO_ACCESS_CODE=<share only with authorized demo visitors>
+DEMO_ACCESS_CODE=DEMO2026
 API_BASE_URL=http://127.0.0.1:8010
 SEED_DEMO_DATA=false
 RUN_RATE_LIMIT_PER_HOUR=20
@@ -37,6 +37,14 @@ UPLOAD_RATE_LIMIT_PER_HOUR=5
 ```
 
 Neon 数据已经单独导入，因此公网容器不下载 Olist 原始 CSV。
+
+更新公开空间：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\deploy_modelscope.py
+```
+
+脚本会读取本地 `.env` 中的敏感配置、上传代码、更新 Studio Secrets，并触发重新部署。公开演示码默认由 `PUBLIC_DEMO_ACCESS_CODE` 覆盖，缺省值为 `DEMO2026`。
 
 ## 公网保护
 
