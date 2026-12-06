@@ -40,6 +40,18 @@ class Dataset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DatasetOwner(Base):
+    __tablename__ = "dataset_owners"
+
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("datasets.id"), primary_key=True
+    )
+    owner_token: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+
 class Customer(Base):
     __tablename__ = "customers"
     __table_args__ = (

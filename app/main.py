@@ -18,7 +18,15 @@ from app.agent.service import CommerceAgentService
 from app.agent.generic_service import GenericAgentService
 from app.config import settings
 from app.db import get_db, init_db
-from app.models import AgentRun, AgentToolCall, Artifact, Dataset, GenericDataset
+from app.limits import MAX_UPLOAD_BYTES, MAX_ZIP_FILES
+from app.models import (
+    AgentRun,
+    AgentToolCall,
+    Artifact,
+    Dataset,
+    DatasetOwner,
+    GenericDataset,
+)
 from app.services.generic_ingestion import (
     GenericDataError,
     ingest_generic_upload,
@@ -125,6 +133,55 @@ def owned_generic_dataset(
     return dataset
 
 
+def visible_olist_dataset(
+    db: Session,
+    dataset_id: str,
+    owner_token: str | None,
+) -> Dataset | None:
+    dataset = db.get(Dataset, dataset_id)
+    if dataset is None or dataset_id.startswith("generic-"):
+        return None
+    if dataset_id == "olist-public":
+        return dataset
+    owner = db.get(DatasetOwner, dataset_id)
+    if owner is not None and owner.owner_token == owner_token:
+        return dataset
+    return None
+
+
+def list_visible_olist_datasets(
+    db: Session,
+    owner_token: str | None,
+) -> list[Dataset]:
+    owned_ids = (
+        set(
+            db.scalars(
+                select(DatasetOwner.dataset_id).where(
+                    DatasetOwner.owner_token == owner_token
+                )
+            ).all()
+        )
+        if owner_token
+        else set()
+    )
+    return [
+        dataset
+        for dataset in list_datasets(db)
+        if dataset.id == "olist-public" or dataset.id in owned_ids
+    ]
+
+
+def can_access_dataset(
+    db: Session,
+    dataset_id: str,
+    owner_token: str | None,
+) -> bool:
+    generic = db.get(GenericDataset, dataset_id)
+    if generic is not None:
+        return generic.owner_token in (None, owner_token)
+    return visible_olist_dataset(db, dataset_id, owner_token) is not None
+
+
 def run_detail(db: Session, run: AgentRun) -> dict[str, Any]:
     calls = db.scalars(
         select(AgentToolCall)
@@ -207,8 +264,9 @@ def datasets(
             "start_date": iso(dataset.start_date),
             "end_date": iso(dataset.end_date),
         }
-        for dataset in list_datasets(db)
-        if not dataset.id.startswith("generic-")
+        for dataset in list_visible_olist_datasets(
+            db, x_client_session
+        )
     ]
     generic = [
         {
@@ -239,7 +297,10 @@ def templates(
     x_client_session: str | None = Header(default=None),
 ) -> list[dict[str, Any]]:
     generic = owned_generic_dataset(db, dataset_id, x_client_session)
-    if db.get(GenericDataset, dataset_id) and generic is None:
+    olist = visible_olist_dataset(
+        db, dataset_id, x_client_session
+    )
+    if generic is None and olist is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
     kind = "generic" if generic else "olist"
     return [
@@ -258,7 +319,18 @@ async def upload_dataset(
     db: Session = Depends(get_db),
     x_client_session: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    content = await file.read()
+    owner_token = (x_client_session or "").strip()
+    if not owner_token or len(owner_token) > 64:
+        raise HTTPException(
+            status_code=400,
+            detail="上传请求缺少有效的访客会话标识",
+        )
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="上传文件不能超过 50 MB",
+        )
     suffix = Path(file.filename or "").suffix.lower()
     try:
         if suffix in {".csv", ".xlsx"}:
@@ -266,7 +338,7 @@ async def upload_dataset(
                 db,
                 file.filename or f"upload{suffix}",
                 content,
-                owner_token=x_client_session,
+                owner_token=owner_token,
             )
             return {
                 "kind": "generic",
@@ -283,11 +355,25 @@ async def upload_dataset(
         if suffix != ".zip":
             raise GenericDataError("仅支持 CSV、XLSX 或 ZIP")
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            names = {Path(item.filename).name for item in archive.infolist()}
+            data_members = [
+                item
+                for item in archive.infolist()
+                if not item.is_dir()
+                and Path(item.filename).suffix.lower()
+                in {".csv", ".xlsx"}
+            ]
+            if len(data_members) > MAX_ZIP_FILES:
+                raise GenericDataError(
+                    f"ZIP 内最多包含 {MAX_ZIP_FILES} 个 CSV/XLSX 文件"
+                )
+            names = {Path(item.filename).name for item in data_members}
         required = set(OLIST_FILES.values())
         if required.issubset(names):
             dataset = ingest_uploaded_zip(
-                db, file.filename or "upload.zip", content
+                db,
+                file.filename or "upload.zip",
+                content,
+                owner_token=owner_token,
             )
             return {
                 "kind": "olist",
@@ -300,7 +386,7 @@ async def upload_dataset(
             db,
             file.filename or "upload.zip",
             content,
-            owner_token=x_client_session,
+            owner_token=owner_token,
         )
         return {
             "kind": "generic",
@@ -329,7 +415,12 @@ def create_run(
     generic_dataset = owned_generic_dataset(
         db, dataset_id, x_client_session
     )
-    if db.get(GenericDataset, dataset_id) and generic_dataset is None:
+    if db.get(GenericDataset, dataset_id):
+        if generic_dataset is None:
+            raise HTTPException(status_code=404, detail="数据集不存在")
+    elif visible_olist_dataset(
+        db, dataset_id, x_client_session
+    ) is None:
         raise HTTPException(status_code=404, detail="数据集不存在")
     is_generic = generic_dataset is not None
     kind = "generic" if is_generic else "olist"
@@ -371,10 +462,7 @@ def runs(
     items = [
         run
         for run in items
-        if (
-            (generic := db.get(GenericDataset, run.dataset_id)) is None
-            or generic.owner_token in (None, x_client_session)
-        )
+        if can_access_dataset(db, run.dataset_id, x_client_session)
     ]
     return [
         {
@@ -398,8 +486,9 @@ def get_run(
     run = db.get(AgentRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="运行不存在")
-    generic = db.get(GenericDataset, run.dataset_id)
-    if generic and generic.owner_token and generic.owner_token != x_client_session:
+    if not can_access_dataset(
+        db, run.dataset_id, x_client_session
+    ):
         raise HTTPException(status_code=404, detail="运行不存在")
     return run_detail(db, run)
 
@@ -415,8 +504,9 @@ def artifact(
     if item is None or item.run_id != run_id:
         raise HTTPException(status_code=404, detail="产物不存在")
     run = db.get(AgentRun, run_id)
-    generic = db.get(GenericDataset, run.dataset_id) if run else None
-    if generic and generic.owner_token and generic.owner_token != x_client_session:
+    if run is None or not can_access_dataset(
+        db, run.dataset_id, x_client_session
+    ):
         raise HTTPException(status_code=404, detail="产物不存在")
     path = Path(item.path).resolve()
     if settings.data_dir.resolve() not in path.parents or not path.is_file():

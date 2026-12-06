@@ -1,0 +1,7 @@
+from __future__ import annotations
+
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_ZIP_FILES = 20
+MAX_TABLE_ROWS = 100_000

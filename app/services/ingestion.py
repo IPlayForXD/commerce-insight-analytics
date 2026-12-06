@@ -12,10 +12,12 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.limits import MAX_UPLOAD_BYTES, MAX_ZIP_UNCOMPRESSED_BYTES
 from app.models import (
     CategoryTranslation,
     Customer,
     Dataset,
+    DatasetOwner,
     Order,
     OrderItem,
     Payment,
@@ -368,22 +370,29 @@ def ingest_uploaded_zip(
     db: Session,
     filename: str,
     content: bytes,
+    owner_token: str,
 ) -> Dataset:
-    if len(content) > 100 * 1024 * 1024:
-        raise DataValidationError("ZIP 不能超过 100 MB")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise DataValidationError("上传文件不能超过 50 MB")
     upload_id = f"upload-{uuid.uuid4().hex[:10]}"
     upload_dir = settings.uploads_dir / upload_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            total_size = 0
             for member in archive.infolist():
+                total_size += member.file_size
+                if total_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise DataValidationError(
+                        "ZIP 解压后不能超过 200 MB"
+                    )
                 name = Path(member.filename).name
                 if name in OLIST_FILES.values():
                     (upload_dir / name).write_bytes(archive.read(member))
     except zipfile.BadZipFile as exc:
         raise DataValidationError("上传文件不是有效 ZIP") from exc
     raw = _read_bundle(upload_dir)
-    return ingest_tables(
+    dataset = ingest_tables(
         db,
         dataset_id=upload_id,
         name=Path(filename).stem[:150],
@@ -391,6 +400,14 @@ def ingest_uploaded_zip(
         description="用户上传的标准 Olist CSV 数据包。",
         raw=raw,
     )
+    db.add(
+        DatasetOwner(
+            dataset_id=dataset.id,
+            owner_token=owner_token,
+        )
+    )
+    db.commit()
+    return dataset
 
 
 def list_datasets(db: Session) -> list[Dataset]:

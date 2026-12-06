@@ -25,13 +25,16 @@ from sqlalchemy import (
 from sqlalchemy.orm import Session
 
 from app.db import engine
+from app.limits import (
+    MAX_TABLE_ROWS,
+    MAX_UPLOAD_BYTES,
+    MAX_ZIP_FILES,
+    MAX_ZIP_UNCOMPRESSED_BYTES,
+)
 from app.models import Dataset, GenericDataset
 from app.services.serialization import json_safe
 
 
-MAX_FILE_SIZE = 50 * 1024 * 1024
-MAX_UNCOMPRESSED_ZIP = 200 * 1024 * 1024
-MAX_ROWS = 100_000
 TABLE_NAME_RE = re.compile(r"^gd_[0-9a-f]{20}$")
 
 SEMANTIC_PATTERNS = {
@@ -119,7 +122,7 @@ def parse_uploads(
     filename: str,
     content: bytes,
 ) -> list[tuple[str, str | None, pd.DataFrame]]:
-    if len(content) > MAX_FILE_SIZE:
+    if len(content) > MAX_UPLOAD_BYTES:
         raise GenericDataError("上传文件不能超过 50 MB")
     suffix = Path(filename).suffix.lower()
     if suffix in {".csv", ".xlsx"}:
@@ -140,11 +143,11 @@ def parse_uploads(
             if not member.is_dir()
             and Path(member.filename).suffix.lower() in {".csv", ".xlsx"}
         ]
-        if len(members) > 20:
+        if len(members) > MAX_ZIP_FILES:
             raise GenericDataError("ZIP 内最多包含 20 个 CSV/XLSX 文件")
         for member in members:
             total_size += member.file_size
-            if total_size > MAX_UNCOMPRESSED_ZIP:
+            if total_size > MAX_ZIP_UNCOMPRESSED_BYTES:
                 raise GenericDataError("ZIP 解压后不能超过 200 MB")
             safe_name = Path(member.filename).name
             results.extend(_read_file(safe_name, archive.read(member)))
@@ -229,8 +232,8 @@ def prepare_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any
     frame = frame.loc[:, ~frame.isna().all(axis=0)]
     if frame.empty:
         raise GenericDataError("清洗后没有有效列")
-    if len(frame) > MAX_ROWS:
-        raise GenericDataError(f"单表最多支持 {MAX_ROWS:,} 行")
+    if len(frame) > MAX_TABLE_ROWS:
+        raise GenericDataError(f"单表最多支持 {MAX_TABLE_ROWS:,} 行")
 
     prepared = pd.DataFrame(index=frame.index)
     profiles = []

@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import time
 import uuid
+from pathlib import Path
 
 import httpx
 import pandas as pd
 import streamlit as st
 
 from app.config import settings
+from app.limits import (
+    MAX_TABLE_ROWS,
+    MAX_UPLOAD_BYTES,
+    MAX_ZIP_FILES,
+    MAX_ZIP_UNCOMPRESSED_BYTES,
+)
 
 
 st.set_page_config(
@@ -163,10 +170,37 @@ with st.sidebar:
         selected_dataset_id = None
 
     with st.expander("上传商务数据集", icon=":material/upload_file:"):
+        st.info(
+            "\n".join(
+                [
+                    f"- 文件不能超过 **{MAX_UPLOAD_BYTES // (1024 * 1024)} MB**。",
+                    f"- 单表最多支持 **{MAX_TABLE_ROWS:,} 行**。",
+                    (
+                        f"- ZIP 最多包含 **{MAX_ZIP_FILES} 个 CSV/XLSX**，"
+                        "解压后不能超过 "
+                        f"**{MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MB**。"
+                    ),
+                    "- 没有数值字段时，无法完成经营总览。",
+                    "- 没有日期字段时，无法分析趋势或训练预测模型。",
+                    "- 预测至少需要约 **40 个周度周期**或 **60 个日度周期**。",
+                    (
+                        f"- 每位访客每小时最多分析 "
+                        f"**{settings.run_rate_limit_per_hour} 次**、上传 "
+                        f"**{settings.upload_rate_limit_per_hour} 次**。"
+                    ),
+                ]
+            ),
+            title="上传与分析边界",
+        )
+        st.caption(
+            "上传数据仅当前浏览器会话可见，并会保存在演示数据库中。"
+        )
         uploaded = st.file_uploader(
             "选择 CSV、XLSX 或 ZIP",
             type=["csv", "xlsx", "zip"],
-            help="可上传任意商务表格；标准 Olist ZIP 会自动识别。",
+            help=(
+                "推荐包含日期和销售额字段；标准 Olist ZIP 会自动识别。"
+            ),
         )
         if st.button(
             "导入数据",
@@ -174,9 +208,22 @@ with st.sidebar:
             key="upload_dataset",
         ):
             if uploaded is None:
-                st.warning("请先选择 ZIP 文件。")
+                st.warning("请先选择 CSV、XLSX 或 ZIP 文件。")
+            elif uploaded.size > MAX_UPLOAD_BYTES:
+                st.error(
+                    f"文件不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB。"
+                )
             else:
                 try:
+                    suffix = Path(uploaded.name).suffix.lower()
+                    media_type = {
+                        ".csv": "text/csv",
+                        ".xlsx": (
+                            "application/vnd.openxmlformats-officedocument."
+                            "spreadsheetml.sheet"
+                        ),
+                        ".zip": "application/zip",
+                    }.get(suffix, "application/octet-stream")
                     response = httpx.post(
                         f"{API}/api/datasets/upload",
                         headers=request_headers(),
@@ -184,7 +231,7 @@ with st.sidebar:
                             "file": (
                                 uploaded.name,
                                 uploaded.getvalue(),
-                                "application/zip",
+                                media_type,
                             )
                         },
                         timeout=300,
