@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 
 import httpx
@@ -237,7 +238,11 @@ with st.container(border=True):
     )
 
 if submitted:
-    with st.spinner("正在执行数据画像、SQL 分析与经营洞察…"):
+    started = time.perf_counter()
+    with st.status(
+        "正在执行数据画像、SQL 分析与经营洞察，首次通常需要 15–30 秒…",
+        expanded=True,
+    ) as status:
         payload, error = api_post(
             "/api/runs",
             {
@@ -245,11 +250,17 @@ if submitted:
                 "template_id": template_id,
             },
         )
-    if error:
-        st.error(error)
-    else:
-        st.session_state["current_run_id"] = payload["run"]["id"]
-        st.success("分析已完成，结果与报告已落库。")
+        elapsed = time.perf_counter() - started
+        if error:
+            status.update(label="分析失败", state="error", expanded=True)
+            st.error(error)
+        else:
+            status.update(
+                label=f"分析完成，用时 {elapsed:.1f} 秒",
+                state="complete",
+                expanded=False,
+            )
+            st.session_state["current_run_id"] = payload["run"]["id"]
 
 run_id = st.session_state.get("current_run_id")
 if not run_id:

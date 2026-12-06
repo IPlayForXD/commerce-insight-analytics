@@ -38,6 +38,14 @@ UPLOAD_RATE_LIMIT_PER_HOUR=5
 
 Neon 数据已经单独导入，因此公网容器不下载 Olist 原始 CSV。
 
+首次导入 Olist 后，在本地连接同一个 Neon 数据库构建分析事实表：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\build_olist_fact.py
+```
+
+事实表不存在时应用仍可运行，但会回退到较慢的原始多表查询。
+
 更新公开空间：
 
 ```powershell

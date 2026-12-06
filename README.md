@@ -49,6 +49,18 @@ Brazilian E-Commerce Public Dataset by Olist：
 
 项目下载脚本使用公开镜像获取 CSV，但保留 Kaggle 原始来源和许可说明。
 
+## 性能优化
+
+Olist 原始分析需要在订单、订单明细、商品、评价和履约字段之间反复联表。项目新增派生表 `olist_order_fact`，保持订单明细粒度并预先聚合订单评价：
+
+- 类目机会：约 `23.4s → 3.8s`
+- 整体 KPI：约 `17.4s → 1.0s`
+- 商品推荐：约 `14.9s → 0.9s`
+- 趋势分析：约 `17.6s → 1.1s`
+- 六工具完整分析：关闭 DeepSeek 时约 `15s`
+
+事实表不存在时会自动回退到原始多表查询，因此小数据集和测试数据库不依赖额外初始化。构建命令与设计见 [数据库设计](docs/database.md#分析事实表)。
+
 ## 分析内容
 
 - 任意 CSV/XLSX/ZIP 上传、字段类型识别和业务含义推断。
@@ -60,6 +72,7 @@ Brazilian E-Commerce Public Dataset by Olist：
 - 趋势分析：最近完整 180 天日 GMV。
 - 智能洞察：DeepSeek 根据真实指标生成经营结论，不编造不存在的数据。
 - 小型预测模型：长历史自动切换为周度，比较简单基线，使用滚动验证选模并保留独立留出测试。
+- 公网性能：Olist 分析使用带索引的订单事实表，完整分析从数分钟降到约 15 秒。
 
 ## 数据库设计
 
@@ -74,6 +87,7 @@ Brazilian E-Commerce Public Dataset by Olist：
 - `payments`
 - `reviews`
 - `category_translations`
+- `olist_order_fact`（派生分析宽表）
 - `agent_runs`
 - `agent_tool_calls`
 - `artifacts`
@@ -149,6 +163,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_all.ps1
 访问 <http://127.0.0.1:8510>。
 
 首次启动 API 时会自动清洗并导入 Olist 数据。也可以通过界面“上传 Olist CSV ZIP”导入标准数据包。
+
+导入完成后构建分析事实表：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\build_olist_fact.py
+```
+
+性能基准：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\benchmark_olist.py
+```
 
 ## 测试
 

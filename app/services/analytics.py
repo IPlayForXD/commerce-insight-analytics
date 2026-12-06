@@ -1,36 +1,54 @@
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.models import Dataset
 
 
+def _has_order_fact(db: Session) -> bool:
+    return inspect(db.get_bind()).has_table("olist_order_fact")
+
+
+def _date_value(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, str):
+        return datetime.fromisoformat(value).date()
+    return value
+
+
 def _bounds(db: Session, dataset_id: str, days: int) -> dict[str, Any]:
-    timestamps = db.execute(
+    dialect = db.get_bind().dialect.name
+    date_expression = (
+        "date(purchase_timestamp)"
+        if dialect == "sqlite"
+        else "CAST(purchase_timestamp AS DATE)"
+    )
+    rows = db.execute(
         text(
-            """
-            SELECT purchase_timestamp
+            f"""
+            SELECT {date_expression} AS order_date,
+                   COUNT(*) AS order_count
             FROM orders
             WHERE dataset_id = :dataset_id
+            GROUP BY {date_expression}
+            ORDER BY order_date
             """
         ),
         {"dataset_id": dataset_id},
-    ).scalars().all()
-    if not timestamps:
+    ).mappings().all()
+    if not rows:
         raise ValueError("数据集没有订单日期")
-    counts: dict[Any, int] = {}
-    for timestamp in timestamps:
-        if isinstance(timestamp, str):
-            key = datetime.fromisoformat(timestamp).date()
-        else:
-            key = timestamp.date() if hasattr(timestamp, "date") else timestamp
-        counts[key] = counts.get(key, 0) + 1
+    counts = {
+        _date_value(row["order_date"]): int(row["order_count"] or 0)
+        for row in rows
+    }
     ordered_dates = sorted(counts)
     selected_date = ordered_dates[-1]
     # Olist ends with a partially captured tail. Pick the latest consecutive
@@ -65,63 +83,132 @@ def overall_kpis(
     days: int = 90,
 ) -> dict[str, Any]:
     bounds = _bounds(db, dataset_id, days)
-    result = db.execute(
-        text(
-            """
-            SELECT
-              SUM(CASE WHEN o.purchase_timestamp >= :current_start
-                       THEN oi.price ELSE 0 END) AS current_gmv,
-              SUM(CASE WHEN o.purchase_timestamp < :current_start
-                       THEN oi.price ELSE 0 END) AS previous_gmv,
-              COUNT(DISTINCT CASE WHEN o.purchase_timestamp >= :current_start
-                                  THEN o.order_id END) AS orders,
-              COUNT(DISTINCT CASE WHEN o.purchase_timestamp >= :current_start
-                                  THEN oi.seller_id END) AS active_sellers,
-              COUNT(DISTINCT CASE WHEN o.purchase_timestamp >= :current_start
-                                  THEN oi.product_id END) AS active_products
-            FROM order_items oi
-            JOIN orders o
-              ON o.dataset_id = oi.dataset_id AND o.order_id = oi.order_id
-            WHERE oi.dataset_id = :dataset_id
-              AND o.status NOT IN ('canceled', 'unavailable')
-              AND o.purchase_timestamp >= :previous_start
-              AND o.purchase_timestamp <= :end_date
-            """
-        ),
-        {"dataset_id": dataset_id, **bounds},
-    ).mappings().one()
-    review = db.execute(
-        text(
-            """
-            SELECT AVG(r.score)
-            FROM reviews r
-            JOIN orders o
-              ON o.dataset_id = r.dataset_id AND o.order_id = r.order_id
-            WHERE r.dataset_id = :dataset_id
-              AND o.purchase_timestamp >= :current_start
-              AND o.purchase_timestamp <= :end_date
-            """
-        ),
-        {"dataset_id": dataset_id, **bounds},
-    ).scalar_one_or_none()
-    delivery = db.execute(
-        text(
-            """
-            SELECT
-              COUNT(CASE WHEN delivered_customer_at IS NOT NULL
-                         AND delivered_customer_at > estimated_delivery_at
-                         THEN 1 END) AS late_orders,
-              COUNT(CASE WHEN delivered_customer_at IS NOT NULL
-                         THEN 1 END) AS delivered_orders
-            FROM orders
-            WHERE dataset_id = :dataset_id
-              AND purchase_timestamp >= :current_start
-              AND purchase_timestamp <= :end_date
-              AND status NOT IN ('canceled', 'unavailable')
-            """
-        ),
-        {"dataset_id": dataset_id, **bounds},
-    ).mappings().one()
+    if _has_order_fact(db):
+        result = db.execute(
+            text(
+                """
+                WITH scoped AS (
+                  SELECT
+                    order_id,
+                    seller_id,
+                    product_id,
+                    price,
+                    review_score,
+                    delivered_customer_at,
+                    estimated_delivery_at,
+                    purchase_timestamp
+                  FROM olist_order_fact
+                  WHERE dataset_id = :dataset_id
+                    AND status NOT IN ('canceled', 'unavailable')
+                    AND purchase_timestamp >= :previous_start
+                    AND purchase_timestamp <= :end_date
+                ),
+                current_orders AS (
+                  SELECT
+                    order_id,
+                    MAX(review_score) AS review_score,
+                    MAX(delivered_customer_at) AS delivered_customer_at,
+                    MAX(estimated_delivery_at) AS estimated_delivery_at
+                  FROM scoped
+                  WHERE purchase_timestamp >= :current_start
+                  GROUP BY order_id
+                )
+                SELECT
+                  SUM(CASE WHEN purchase_timestamp >= :current_start
+                           THEN price ELSE 0 END) AS current_gmv,
+                  SUM(CASE WHEN purchase_timestamp < :current_start
+                           THEN price ELSE 0 END) AS previous_gmv,
+                  COUNT(DISTINCT CASE
+                    WHEN purchase_timestamp >= :current_start
+                    THEN order_id END) AS orders,
+                  COUNT(DISTINCT CASE
+                    WHEN purchase_timestamp >= :current_start
+                    THEN seller_id END) AS active_sellers,
+                  COUNT(DISTINCT CASE
+                    WHEN purchase_timestamp >= :current_start
+                    THEN product_id END) AS active_products,
+                  (SELECT AVG(review_score)
+                   FROM current_orders
+                   WHERE review_score IS NOT NULL) AS avg_review,
+                  (SELECT COUNT(*)
+                   FROM current_orders
+                   WHERE delivered_customer_at IS NOT NULL) AS delivered_orders,
+                  (SELECT COUNT(*)
+                   FROM current_orders
+                   WHERE delivered_customer_at IS NOT NULL
+                     AND delivered_customer_at > estimated_delivery_at)
+                    AS late_orders
+                FROM scoped
+                """
+            ),
+            {"dataset_id": dataset_id, **bounds},
+        ).mappings().one()
+        review = result["avg_review"]
+        delivery = result
+    else:
+        result = db.execute(
+            text(
+                """
+                SELECT
+                  SUM(CASE WHEN o.purchase_timestamp >= :current_start
+                           THEN oi.price ELSE 0 END) AS current_gmv,
+                  SUM(CASE WHEN o.purchase_timestamp < :current_start
+                           THEN oi.price ELSE 0 END) AS previous_gmv,
+                  COUNT(DISTINCT CASE
+                    WHEN o.purchase_timestamp >= :current_start
+                    THEN o.order_id END) AS orders,
+                  COUNT(DISTINCT CASE
+                    WHEN o.purchase_timestamp >= :current_start
+                    THEN oi.seller_id END) AS active_sellers,
+                  COUNT(DISTINCT CASE
+                    WHEN o.purchase_timestamp >= :current_start
+                    THEN oi.product_id END) AS active_products
+                FROM order_items oi
+                JOIN orders o
+                  ON o.dataset_id = oi.dataset_id
+                 AND o.order_id = oi.order_id
+                WHERE oi.dataset_id = :dataset_id
+                  AND o.status NOT IN ('canceled', 'unavailable')
+                  AND o.purchase_timestamp >= :previous_start
+                  AND o.purchase_timestamp <= :end_date
+                """
+            ),
+            {"dataset_id": dataset_id, **bounds},
+        ).mappings().one()
+        review = db.execute(
+            text(
+                """
+                SELECT AVG(r.score)
+                FROM reviews r
+                JOIN orders o
+                  ON o.dataset_id = r.dataset_id
+                 AND o.order_id = r.order_id
+                WHERE r.dataset_id = :dataset_id
+                  AND o.purchase_timestamp >= :current_start
+                  AND o.purchase_timestamp <= :end_date
+                """
+            ),
+            {"dataset_id": dataset_id, **bounds},
+        ).scalar_one_or_none()
+        delivery = db.execute(
+            text(
+                """
+                SELECT
+                  COUNT(CASE WHEN delivered_customer_at IS NOT NULL
+                             AND delivered_customer_at >
+                                 estimated_delivery_at
+                             THEN 1 END) AS late_orders,
+                  COUNT(CASE WHEN delivered_customer_at IS NOT NULL
+                             THEN 1 END) AS delivered_orders
+                FROM orders
+                WHERE dataset_id = :dataset_id
+                  AND purchase_timestamp >= :current_start
+                  AND purchase_timestamp <= :end_date
+                  AND status NOT IN ('canceled', 'unavailable')
+                """
+            ),
+            {"dataset_id": dataset_id, **bounds},
+        ).mappings().one()
     gmv = float(result["current_gmv"] or 0)
     previous_gmv = float(result["previous_gmv"] or 0)
     orders = int(result["orders"] or 0)
@@ -149,68 +236,141 @@ def category_opportunities(
     days: int = 90,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     bounds = _bounds(db, dataset_id, days)
-    sql = text(
-        """
-        SELECT
-          p.category_name_en AS category,
-          SUM(CASE WHEN o.purchase_timestamp >= :current_start
-                   THEN oi.price ELSE 0 END) AS current_gmv,
-          SUM(CASE WHEN o.purchase_timestamp < :current_start
-                   THEN oi.price ELSE 0 END) AS previous_gmv,
-          COUNT(DISTINCT CASE WHEN o.purchase_timestamp >= :current_start
-                              THEN o.order_id END) AS current_orders,
-          COUNT(DISTINCT CASE WHEN o.purchase_timestamp >= :current_start
-                              THEN oi.seller_id END) AS current_sellers,
-          SUM(CASE WHEN o.purchase_timestamp >= :current_start
-                   THEN oi.freight_value ELSE 0 END) AS current_freight,
-          AVG(CASE WHEN o.purchase_timestamp >= :current_start
-                   THEN oi.price END) AS avg_price
-        FROM order_items oi
-        JOIN orders o
-          ON o.dataset_id = oi.dataset_id AND o.order_id = oi.order_id
-        JOIN products p
-          ON p.dataset_id = oi.dataset_id AND p.product_id = oi.product_id
-        WHERE oi.dataset_id = :dataset_id
-          AND o.status NOT IN ('canceled', 'unavailable')
-          AND o.purchase_timestamp >= :previous_start
-          AND o.purchase_timestamp <= :end_date
-        GROUP BY p.category_name_en
-        """
-    )
-    frame = pd.read_sql(
-        sql,
-        db.connection(),
-        params={"dataset_id": dataset_id, **bounds},
-    )
+    use_fact = _has_order_fact(db)
+    if use_fact:
+        sql = text(
+            """
+            WITH scoped AS (
+              SELECT
+                category_name_en AS category,
+                order_id,
+                seller_id,
+                price,
+                freight_value,
+                review_score,
+                purchase_timestamp
+              FROM olist_order_fact
+              WHERE dataset_id = :dataset_id
+                AND status NOT IN ('canceled', 'unavailable')
+                AND purchase_timestamp >= :previous_start
+                AND purchase_timestamp <= :end_date
+            ),
+            category_metrics AS (
+              SELECT
+                category,
+                SUM(CASE WHEN purchase_timestamp >= :current_start
+                         THEN price ELSE 0 END) AS current_gmv,
+                SUM(CASE WHEN purchase_timestamp < :current_start
+                         THEN price ELSE 0 END) AS previous_gmv,
+                COUNT(DISTINCT CASE
+                  WHEN purchase_timestamp >= :current_start
+                  THEN order_id END) AS current_orders,
+                COUNT(DISTINCT CASE
+                  WHEN purchase_timestamp >= :current_start
+                  THEN seller_id END) AS current_sellers,
+                SUM(CASE WHEN purchase_timestamp >= :current_start
+                         THEN freight_value ELSE 0 END) AS current_freight,
+                AVG(CASE WHEN purchase_timestamp >= :current_start
+                         THEN price END) AS avg_price
+              FROM scoped
+              GROUP BY category
+            ),
+            category_reviews AS (
+              SELECT category, AVG(review_score) AS avg_review
+              FROM (
+                SELECT DISTINCT category, order_id, review_score
+                FROM scoped
+                WHERE purchase_timestamp >= :current_start
+                  AND review_score IS NOT NULL
+              ) current_category_orders
+              GROUP BY category
+            )
+            SELECT
+              metrics.*,
+              COALESCE(reviews.avg_review, 0) AS avg_review
+            FROM category_metrics metrics
+            LEFT JOIN category_reviews reviews
+              ON reviews.category = metrics.category
+            """
+        )
+        frame = pd.read_sql(
+            sql,
+            db.connection(),
+            params={"dataset_id": dataset_id, **bounds},
+        )
+    else:
+        sql = text(
+            """
+            SELECT
+              p.category_name_en AS category,
+              SUM(CASE WHEN o.purchase_timestamp >= :current_start
+                       THEN oi.price ELSE 0 END) AS current_gmv,
+              SUM(CASE WHEN o.purchase_timestamp < :current_start
+                       THEN oi.price ELSE 0 END) AS previous_gmv,
+              COUNT(DISTINCT CASE
+                WHEN o.purchase_timestamp >= :current_start
+                THEN o.order_id END) AS current_orders,
+              COUNT(DISTINCT CASE
+                WHEN o.purchase_timestamp >= :current_start
+                THEN oi.seller_id END) AS current_sellers,
+              SUM(CASE WHEN o.purchase_timestamp >= :current_start
+                       THEN oi.freight_value ELSE 0 END) AS current_freight,
+              AVG(CASE WHEN o.purchase_timestamp >= :current_start
+                       THEN oi.price END) AS avg_price
+            FROM order_items oi
+            JOIN orders o
+              ON o.dataset_id = oi.dataset_id
+             AND o.order_id = oi.order_id
+            JOIN products p
+              ON p.dataset_id = oi.dataset_id
+             AND p.product_id = oi.product_id
+            WHERE oi.dataset_id = :dataset_id
+              AND o.status NOT IN ('canceled', 'unavailable')
+              AND o.purchase_timestamp >= :previous_start
+              AND o.purchase_timestamp <= :end_date
+            GROUP BY p.category_name_en
+            """
+        )
+        frame = pd.read_sql(
+            sql,
+            db.connection(),
+            params={"dataset_id": dataset_id, **bounds},
+        )
     if frame.empty:
         return frame, {"sql": str(sql), "categories": 0, **bounds}
-    reviews = pd.read_sql(
-        text(
-            """
-            WITH category_orders AS (
-              SELECT DISTINCT p.category_name_en AS category, o.order_id
-              FROM order_items oi
-              JOIN orders o
-                ON o.dataset_id = oi.dataset_id AND o.order_id = oi.order_id
-              JOIN products p
-                ON p.dataset_id = oi.dataset_id AND p.product_id = oi.product_id
-              WHERE oi.dataset_id = :dataset_id
-                AND o.status NOT IN ('canceled', 'unavailable')
-                AND o.purchase_timestamp >= :current_start
-                AND o.purchase_timestamp <= :end_date
-            )
-            SELECT co.category, AVG(r.score) AS avg_review
-            FROM category_orders co
-            JOIN reviews r
-              ON r.dataset_id = :dataset_id AND r.order_id = co.order_id
-            GROUP BY co.category
-            """
-        ),
-        db.connection(),
-        params={"dataset_id": dataset_id, **bounds},
-    )
-    frame = frame.merge(reviews, on="category", how="left")
-    frame["avg_review"] = frame["avg_review"].fillna(0)
+    if not use_fact:
+        reviews = pd.read_sql(
+            text(
+                """
+                WITH category_orders AS (
+                  SELECT DISTINCT
+                    p.category_name_en AS category,
+                    o.order_id
+                  FROM order_items oi
+                  JOIN orders o
+                    ON o.dataset_id = oi.dataset_id
+                   AND o.order_id = oi.order_id
+                  JOIN products p
+                    ON p.dataset_id = oi.dataset_id
+                   AND p.product_id = oi.product_id
+                  WHERE oi.dataset_id = :dataset_id
+                    AND o.status NOT IN ('canceled', 'unavailable')
+                    AND o.purchase_timestamp >= :current_start
+                    AND o.purchase_timestamp <= :end_date
+                )
+                SELECT co.category, AVG(r.score) AS avg_review
+                FROM category_orders co
+                JOIN reviews r
+                  ON r.dataset_id = :dataset_id
+                 AND r.order_id = co.order_id
+                GROUP BY co.category
+                """
+            ),
+            db.connection(),
+            params={"dataset_id": dataset_id, **bounds},
+        )
+        frame = frame.merge(reviews, on="category", how="left")
+        frame["avg_review"] = frame["avg_review"].fillna(0)
     # Exclude low-sample categories from business ranking and visualization.
     frame = frame[frame["current_orders"] >= 50].copy()
     if frame.empty:
@@ -274,37 +434,66 @@ def product_opportunities(
     placeholders = ", ".join(
         f":category_{index}" for index in range(len(categories))
     )
-    sql = text(
-        f"""
-        SELECT
-          oi.product_id,
-          p.category_name_en AS category,
-          SUM(oi.price) AS revenue,
-          COUNT(DISTINCT oi.order_id) AS orders,
-          COUNT(DISTINCT oi.seller_id) AS sellers,
-          AVG(oi.price) AS avg_price,
-          AVG(oi.freight_value) AS avg_freight,
-          AVG(p.photos_qty) AS avg_photos,
-          AVG(pn.review_score) AS avg_review
-        FROM order_items oi
-        JOIN orders o
-          ON o.dataset_id = oi.dataset_id AND o.order_id = oi.order_id
-        JOIN products p
-          ON p.dataset_id = oi.dataset_id AND p.product_id = oi.product_id
-        LEFT JOIN (
-          SELECT order_id, AVG(score) AS review_score
-          FROM reviews WHERE dataset_id = :dataset_id GROUP BY order_id
-        ) pn ON pn.order_id = oi.order_id
-        WHERE oi.dataset_id = :dataset_id
-          AND o.status NOT IN ('canceled', 'unavailable')
-          AND o.purchase_timestamp >= :current_start
-          AND o.purchase_timestamp <= :end_date
-          AND p.category_name_en IN ({placeholders})
-        GROUP BY oi.product_id, p.category_name_en
-        ORDER BY revenue DESC
-        LIMIT {int(limit)}
-        """
-    )
+    if _has_order_fact(db):
+        sql = text(
+            f"""
+            SELECT
+              product_id,
+              category_name_en AS category,
+              SUM(price) AS revenue,
+              COUNT(DISTINCT order_id) AS orders,
+              COUNT(DISTINCT seller_id) AS sellers,
+              AVG(price) AS avg_price,
+              AVG(freight_value) AS avg_freight,
+              AVG(photos_qty) AS avg_photos,
+              AVG(review_score) AS avg_review
+            FROM olist_order_fact
+            WHERE dataset_id = :dataset_id
+              AND status NOT IN ('canceled', 'unavailable')
+              AND purchase_timestamp >= :current_start
+              AND purchase_timestamp <= :end_date
+              AND category_name_en IN ({placeholders})
+            GROUP BY product_id, category_name_en
+            ORDER BY revenue DESC
+            LIMIT {int(limit)}
+            """
+        )
+    else:
+        sql = text(
+            f"""
+            SELECT
+              oi.product_id,
+              p.category_name_en AS category,
+              SUM(oi.price) AS revenue,
+              COUNT(DISTINCT oi.order_id) AS orders,
+              COUNT(DISTINCT oi.seller_id) AS sellers,
+              AVG(oi.price) AS avg_price,
+              AVG(oi.freight_value) AS avg_freight,
+              AVG(p.photos_qty) AS avg_photos,
+              AVG(pn.review_score) AS avg_review
+            FROM order_items oi
+            JOIN orders o
+              ON o.dataset_id = oi.dataset_id
+             AND o.order_id = oi.order_id
+            JOIN products p
+              ON p.dataset_id = oi.dataset_id
+             AND p.product_id = oi.product_id
+            LEFT JOIN (
+              SELECT order_id, AVG(score) AS review_score
+              FROM reviews
+              WHERE dataset_id = :dataset_id
+              GROUP BY order_id
+            ) pn ON pn.order_id = oi.order_id
+            WHERE oi.dataset_id = :dataset_id
+              AND o.status NOT IN ('canceled', 'unavailable')
+              AND o.purchase_timestamp >= :current_start
+              AND o.purchase_timestamp <= :end_date
+              AND p.category_name_en IN ({placeholders})
+            GROUP BY oi.product_id, p.category_name_en
+            ORDER BY revenue DESC
+            LIMIT {int(limit)}
+            """
+        )
     params = {
         "dataset_id": dataset_id,
         **bounds,
@@ -330,15 +519,33 @@ def daily_trend(
     days: int = 180,
 ) -> pd.DataFrame:
     bounds = _bounds(db, dataset_id, days)
-    frame = pd.read_sql(
-        text(
+    if _has_order_fact(db):
+        sql = text(
             """
-            SELECT CAST(o.purchase_timestamp AS DATE) AS metric_date,
-                   SUM(oi.price) AS gmv,
-                   COUNT(DISTINCT o.order_id) AS orders
+            SELECT
+              purchase_date AS metric_date,
+              SUM(price) AS gmv,
+              COUNT(DISTINCT order_id) AS orders
+            FROM olist_order_fact
+            WHERE dataset_id = :dataset_id
+              AND status NOT IN ('canceled', 'unavailable')
+              AND purchase_timestamp >= :current_start
+              AND purchase_timestamp <= :end_date
+            GROUP BY purchase_date
+            ORDER BY purchase_date
+            """
+        )
+    else:
+        sql = text(
+            """
+            SELECT
+              CAST(o.purchase_timestamp AS DATE) AS metric_date,
+              SUM(oi.price) AS gmv,
+              COUNT(DISTINCT o.order_id) AS orders
             FROM order_items oi
             JOIN orders o
-              ON o.dataset_id = oi.dataset_id AND o.order_id = oi.order_id
+              ON o.dataset_id = oi.dataset_id
+             AND o.order_id = oi.order_id
             WHERE oi.dataset_id = :dataset_id
               AND o.status NOT IN ('canceled', 'unavailable')
               AND o.purchase_timestamp >= :current_start
@@ -346,7 +553,9 @@ def daily_trend(
             GROUP BY CAST(o.purchase_timestamp AS DATE)
             ORDER BY metric_date
             """
-        ),
+        )
+    frame = pd.read_sql(
+        sql,
         db.connection(),
         params={"dataset_id": dataset_id, **bounds},
     )
