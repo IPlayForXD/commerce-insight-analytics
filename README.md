@@ -6,6 +6,8 @@
 
 公开演示码：`DEMO2026`。应用保留固定模板、访问控制和每小时限流。
 
+![ModelScope 在线演示](docs/modelscope-live.png)
+
 ![首页](docs/ui-home.png)
 
 ![经营分析结果](docs/ui-result.png)
