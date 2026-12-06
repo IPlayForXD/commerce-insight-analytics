@@ -29,7 +29,7 @@ app.py
 DATABASE_URL=<Neon connection string>
 DEEPSEEK_API_KEY=<DeepSeek key>
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEMO_ACCESS_CODE=<share this only with interviewers>
+DEMO_ACCESS_CODE=<share only with authorized demo visitors>
 API_BASE_URL=http://127.0.0.1:8010
 SEED_DEMO_DATA=false
 RUN_RATE_LIMIT_PER_HOUR=20
