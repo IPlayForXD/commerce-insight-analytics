@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from collections import defaultdict, deque
 import io
 from pathlib import Path
+import time
 from typing import Any
 import zipfile
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -62,6 +64,65 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+request_windows: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+def client_identity(request: Request) -> str:
+    return (
+        request.headers.get("X-Client-Session")
+        or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+
+
+@app.middleware("http")
+async def protect_demo_api(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/health":
+        if (
+            settings.demo_access_code
+            and request.headers.get("X-Demo-Access-Code")
+            != settings.demo_access_code
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "演示访问码无效"},
+            )
+    if request.method == "POST" and path in {
+        "/api/runs",
+        "/api/datasets/upload",
+    }:
+        action = "run" if path == "/api/runs" else "upload"
+        limit = (
+            settings.run_rate_limit_per_hour
+            if action == "run"
+            else settings.upload_rate_limit_per_hour
+        )
+        window = request_windows[(client_identity(request), action)]
+        now = time.time()
+        while window and now - window[0] > 3600:
+            window.popleft()
+        if len(window) >= limit:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "演示请求过于频繁，请稍后再试"},
+            )
+        window.append(now)
+    return await call_next(request)
+
+
+def owned_generic_dataset(
+    db: Session,
+    dataset_id: str,
+    owner_token: str | None,
+) -> GenericDataset | None:
+    dataset = db.get(GenericDataset, dataset_id)
+    if dataset is None:
+        return None
+    if dataset.owner_token and dataset.owner_token != owner_token:
+        return None
+    return dataset
 
 
 def run_detail(db: Session, run: AgentRun) -> dict[str, Any]:
@@ -128,7 +189,10 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @app.get("/api/datasets")
-def datasets(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def datasets(
+    db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
     olist = [
         {
             "id": dataset.id,
@@ -163,7 +227,7 @@ def datasets(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "mapping": item.mapping_json,
             "quality": item.quality_report,
         }
-        for item in list_generic_datasets(db)
+        for item in list_generic_datasets(db, x_client_session)
     ]
     return generic + olist
 
@@ -172,8 +236,12 @@ def datasets(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
 def templates(
     dataset_id: str,
     db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
 ) -> list[dict[str, Any]]:
-    kind = "generic" if db.get(GenericDataset, dataset_id) else "olist"
+    generic = owned_generic_dataset(db, dataset_id, x_client_session)
+    if db.get(GenericDataset, dataset_id) and generic is None:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    kind = "generic" if generic else "olist"
     return [
         {
             "id": template_id,
@@ -188,13 +256,17 @@ def templates(
 async def upload_dataset(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
 ) -> dict[str, Any]:
     content = await file.read()
     suffix = Path(file.filename or "").suffix.lower()
     try:
         if suffix in {".csv", ".xlsx"}:
             created = ingest_generic_upload(
-                db, file.filename or f"upload{suffix}", content
+                db,
+                file.filename or f"upload{suffix}",
+                content,
+                owner_token=x_client_session,
             )
             return {
                 "kind": "generic",
@@ -225,7 +297,10 @@ async def upload_dataset(
                 "items": dataset.item_count,
             }
         created = ingest_generic_upload(
-            db, file.filename or "upload.zip", content
+            db,
+            file.filename or "upload.zip",
+            content,
+            owner_token=x_client_session,
         )
         return {
             "kind": "generic",
@@ -247,10 +322,16 @@ async def upload_dataset(
 def create_run(
     payload: dict[str, Any],
     db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
 ) -> dict[str, Any]:
     dataset_id = str(payload.get("dataset_id", "olist-public"))
     template_id = str(payload.get("template_id", "")).strip()
-    is_generic = db.get(GenericDataset, dataset_id) is not None
+    generic_dataset = owned_generic_dataset(
+        db, dataset_id, x_client_session
+    )
+    if db.get(GenericDataset, dataset_id) and generic_dataset is None:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    is_generic = generic_dataset is not None
     kind = "generic" if is_generic else "olist"
     template = get_template(kind, template_id)
     if template is None:
@@ -277,12 +358,24 @@ def create_run(
 
 
 @app.get("/api/runs")
-def runs(limit: int = 20, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def runs(
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
     items = db.scalars(
         select(AgentRun)
         .order_by(AgentRun.started_at.desc())
         .limit(min(limit, 100))
     ).all()
+    items = [
+        run
+        for run in items
+        if (
+            (generic := db.get(GenericDataset, run.dataset_id)) is None
+            or generic.owner_token in (None, x_client_session)
+        )
+    ]
     return [
         {
             "id": run.id,
@@ -297,9 +390,16 @@ def runs(limit: int = 20, db: Session = Depends(get_db)) -> list[dict[str, Any]]
 
 
 @app.get("/api/runs/{run_id}")
-def get_run(run_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_run(
+    run_id: str,
+    db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
+) -> dict[str, Any]:
     run = db.get(AgentRun, run_id)
     if run is None:
+        raise HTTPException(status_code=404, detail="运行不存在")
+    generic = db.get(GenericDataset, run.dataset_id)
+    if generic and generic.owner_token and generic.owner_token != x_client_session:
         raise HTTPException(status_code=404, detail="运行不存在")
     return run_detail(db, run)
 
@@ -309,9 +409,14 @@ def artifact(
     run_id: str,
     artifact_id: int,
     db: Session = Depends(get_db),
+    x_client_session: str | None = Header(default=None),
 ) -> FileResponse:
     item = db.get(Artifact, artifact_id)
     if item is None or item.run_id != run_id:
+        raise HTTPException(status_code=404, detail="产物不存在")
+    run = db.get(AgentRun, run_id)
+    generic = db.get(GenericDataset, run.dataset_id) if run else None
+    if generic and generic.owner_token and generic.owner_token != x_client_session:
         raise HTTPException(status_code=404, detail="产物不存在")
     path = Path(item.path).resolve()
     if settings.data_dir.resolve() not in path.parents or not path.is_file():

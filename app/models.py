@@ -196,6 +196,7 @@ class GenericDataset(Base):
     __tablename__ = "generic_datasets"
 
     id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    owner_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     name: Mapped[str] = mapped_column(String(240))
     source_file: Mapped[str] = mapped_column(String(500))
     sheet_name: Mapped[str | None] = mapped_column(String(160), nullable=True)

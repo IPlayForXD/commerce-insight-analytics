@@ -159,4 +159,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_all.ps1
 - [面试讲解](docs/interview_guide.md)
 - [简历写法](docs/resume_bullets.md)
 - [Devbox / FDE 岗位映射](docs/job_mapping.md)
+- [ModelScope 免费创空间部署](docs/modelscope_deploy.md)
 

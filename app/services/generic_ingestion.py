@@ -19,6 +19,7 @@ from sqlalchemy import (
     MetaData,
     Table,
     Text,
+    or_,
     select,
 )
 from sqlalchemy.orm import Session
@@ -376,6 +377,7 @@ def ingest_generic_upload(
     db: Session,
     filename: str,
     content: bytes,
+    owner_token: str | None = None,
 ) -> list[GenericDataset]:
     parsed = parse_uploads(filename, content)
     results = []
@@ -407,6 +409,7 @@ def ingest_generic_upload(
         )
         generic = GenericDataset(
             id=dataset_id,
+            owner_token=owner_token,
             name=display_name[:240],
             source_file=filename,
             sheet_name=sheet_name,
@@ -438,9 +441,19 @@ def ingest_generic_upload(
     return results
 
 
-def list_generic_datasets(db: Session) -> list[GenericDataset]:
+def list_generic_datasets(
+    db: Session,
+    owner_token: str | None = None,
+) -> list[GenericDataset]:
     return db.scalars(
-        select(GenericDataset).order_by(GenericDataset.created_at.desc())
+        select(GenericDataset)
+        .where(
+            or_(
+                GenericDataset.owner_token.is_(None),
+                GenericDataset.owner_token == owner_token,
+            )
+        )
+        .order_by(GenericDataset.created_at.desc())
     ).all()
 
 

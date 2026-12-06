@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import uuid
+
 import httpx
 import pandas as pd
 import streamlit as st
@@ -16,10 +18,43 @@ st.set_page_config(
 
 API = settings.api_base_url.rstrip("/")
 
+if "client_session" not in st.session_state:
+    st.session_state["client_session"] = uuid.uuid4().hex
+
+if settings.demo_access_code:
+    with st.sidebar:
+        st.subheader("演示访问")
+        access_code = st.text_input(
+            "演示访问码",
+            type="password",
+            key="demo_access_code_input",
+        )
+        if not access_code:
+            st.info("请输入演示访问码后继续使用。")
+            st.stop()
+        if access_code != settings.demo_access_code:
+            st.error("演示访问码无效。")
+            st.stop()
+        st.session_state["demo_access_code"] = access_code
+
+
+def request_headers() -> dict[str, str]:
+    headers = {
+        "X-Client-Session": st.session_state["client_session"],
+    }
+    access_code = st.session_state.get("demo_access_code")
+    if access_code:
+        headers["X-Demo-Access-Code"] = access_code
+    return headers
+
 
 def api_get(path: str, timeout: float = 20) -> tuple[object | None, str | None]:
     try:
-        response = httpx.get(f"{API}{path}", timeout=timeout)
+        response = httpx.get(
+            f"{API}{path}",
+            headers=request_headers(),
+            timeout=timeout,
+        )
         response.raise_for_status()
         return response.json(), None
     except Exception as exc:
@@ -32,7 +67,12 @@ def api_post(
     timeout: float = 300,
 ) -> tuple[object | None, str | None]:
     try:
-        response = httpx.post(f"{API}{path}", json=payload, timeout=timeout)
+        response = httpx.post(
+            f"{API}{path}",
+            json=payload,
+            headers=request_headers(),
+            timeout=timeout,
+        )
         response.raise_for_status()
         return response.json(), None
     except httpx.HTTPStatusError as exc:
@@ -138,6 +178,7 @@ with st.sidebar:
                 try:
                     response = httpx.post(
                         f"{API}/api/datasets/upload",
+                        headers=request_headers(),
                         files={
                             "file": (
                                 uploaded.name,
@@ -404,7 +445,9 @@ if result.get("mode") == "generic":
     with generic_tabs[5]:
         for artifact in run_payload.get("artifacts", []):
             content = httpx.get(
-                f"{API}{artifact['url']}", timeout=60
+                f"{API}{artifact['url']}",
+                headers=request_headers(),
+                timeout=60,
             ).content
             st.download_button(
                 f"下载 {artifact['name']}",
@@ -583,6 +626,7 @@ with tabs[5]:
         try:
             content = httpx.get(
                 f"{API}{artifact['url']}",
+                headers=request_headers(),
                 timeout=60,
             ).content
             st.download_button(

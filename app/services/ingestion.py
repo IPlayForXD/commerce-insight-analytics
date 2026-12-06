@@ -117,6 +117,7 @@ def clean_olist_tables(
         reviews["review_score"], errors="coerce"
     ).clip(1, 5)
     reviews = reviews.dropna(subset=["review_score"])
+    reviews["review_score"] = reviews["review_score"].round().astype(int)
     reviews["review_creation_date"] = pd.to_datetime(
         reviews["review_creation_date"], errors="coerce"
     )
@@ -143,6 +144,20 @@ def clean_olist_tables(
         .fillna(products["product_category_name"])
         .fillna("unknown")
     )
+    for column in (
+        "product_name_lenght",
+        "product_description_lenght",
+        "product_photos_qty",
+        "product_weight_g",
+        "product_length_cm",
+        "product_height_cm",
+        "product_width_cm",
+    ):
+        products[column] = (
+            pd.to_numeric(products[column], errors="coerce")
+            .round()
+            .astype("Int64")
+        )
     products = products.drop_duplicates("product_id", keep="last")
     tables["products"] = products
 
