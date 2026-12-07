@@ -13,7 +13,14 @@ import pandas as pd
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AgentRun, AgentToolCall, Artifact, GenericDataset, utcnow
+from app.models import (
+    AgentRun,
+    AgentToolCall,
+    Artifact,
+    GenericDataset,
+    GenericDatasetSnapshot,
+    utcnow,
+)
 from app.services.generic_analytics import (
     _mapped_column,
     _measure_column,
@@ -22,6 +29,7 @@ from app.services.generic_analytics import (
     generic_trend,
 )
 from app.services.forecast import train_forecast_model
+from app.services.generic_ingestion import load_generic_frame
 from app.services.generic_reporting import export_generic_reports
 from app.services.serialization import json_safe, records
 
@@ -153,6 +161,7 @@ class GenericContext:
     breakdown: pd.DataFrame = field(default_factory=pd.DataFrame)
     dimensions: list[str] = field(default_factory=list)
     forecast: dict[str, Any] = field(default_factory=dict)
+    snapshot_loaded: bool = False
     summary: str = ""
     artifacts: list[Path] = field(default_factory=list)
 
@@ -172,6 +181,28 @@ class GenericTools:
         }
 
     def calculate_overview(self) -> dict[str, Any]:
+        snapshot = self.context.db.get(
+            GenericDatasetSnapshot, self.context.dataset.id
+        )
+        if snapshot is not None:
+            payload = snapshot.payload_json or {}
+            self.context.columns = pd.DataFrame(
+                payload.get("columns") or []
+            )
+            self.context.mapping = payload.get("mapping") or {}
+            self.context.kpis = payload.get("kpis") or {}
+            self.context.trend = pd.DataFrame(
+                payload.get("trend") or []
+            )
+            self.context.trend_summary = (
+                payload.get("trend_summary") or {}
+            )
+            self.context.breakdown = pd.DataFrame(
+                payload.get("breakdown") or []
+            )
+            self.context.dimensions = payload.get("dimensions") or []
+            self.context.snapshot_loaded = True
+            return self.context.kpis
         frame, columns, mapping, kpis = generic_overview(
             self.context.db, self.context.dataset
         )
@@ -182,6 +213,11 @@ class GenericTools:
         return kpis
 
     def analyze_trend(self) -> dict[str, Any]:
+        if self.context.snapshot_loaded:
+            return {
+                "summary": self.context.trend_summary,
+                "points": len(self.context.trend),
+            }
         trend, summary = generic_trend(
             self.context.dataset, self.context.frame
         )
@@ -190,6 +226,12 @@ class GenericTools:
         return {"summary": summary, "points": len(trend)}
 
     def analyze_breakdown(self) -> dict[str, Any]:
+        if self.context.snapshot_loaded:
+            return {
+                "dimensions": self.context.dimensions,
+                "rows": len(self.context.breakdown),
+                "top": records(self.context.breakdown.head(12)),
+            }
         breakdown, dimensions = generic_breakdown(
             self.context.dataset, self.context.frame
         )
@@ -205,6 +247,10 @@ class GenericTools:
         date_mapped = _mapped_column(self.context.dataset, "date")
         if not date_mapped:
             raise ValueError("未识别到日期字段，无法训练预测模型")
+        if self.context.frame.empty:
+            self.context.frame = load_generic_frame(
+                self.context.db, self.context.dataset
+            ).drop(columns=["row_id"], errors="ignore")
         target_key, target_name = _measure_column(
             self.context.dataset, self.context.frame
         )

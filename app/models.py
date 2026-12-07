@@ -221,6 +221,18 @@ class GenericDataset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class GenericDatasetSnapshot(Base):
+    __tablename__ = "generic_dataset_snapshots"
+
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("generic_datasets.id"), primary_key=True
+    )
+    payload_json: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+
 class AgentRun(Base):
     __tablename__ = "agent_runs"
 

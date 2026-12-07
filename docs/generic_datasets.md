@@ -76,6 +76,25 @@ SQLite 测试环境自动保留批量 `INSERT` 回退路径。
 选中新数据集并显示成功提示。公开 ModelScope 环境实测 27,901 行上传约
 `12s`，1,000 行 Kaggle Supermarket Sales 数据约 `9s`。
 
+上传完成时会在同一进程内生成 `generic_dataset_snapshots` 分析快照，包含：
+
+- 核心数值指标；
+- 字段画像和业务映射；
+- 月度趋势；
+- 维度拆解；
+- 数据质量指标。
+
+后续运行分析模板时直接读取快照，不再从 Neon 重新下载整张动态表。27,901 行
+数据集的快照分析 API 约 `2s`，页面完整显示结果约 `8s`。公开 ModelScope
+环境实测上传约 `12s`，随后分析状态约 `10s` 完成，包含外层页面的总耗时约
+`19s`。
+
+已有数据集可补建快照：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\build_generic_snapshots.py
+```
+
 限流：
 
 - 每位访客每小时最多运行 20 次分析；

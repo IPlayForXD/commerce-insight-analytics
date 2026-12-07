@@ -12,6 +12,8 @@
 
 ![上传 Kaggle 商务数据并完成分析](docs/kaggle-business-analysis.png)
 
+![大文件快照分析结果](docs/generic-snapshot-result.png)
+
 ![首页](docs/ui-home.png)
 
 ![经营分析结果](docs/ui-result.png)
@@ -81,6 +83,8 @@ Olist 原始分析需要在订单、订单明细、商品、评价和履约字�
 - 公网性能：Olist 分析使用带索引的事实表和固定模板快照，完整分析从数分钟降到约 10 秒。
 - 通用数据上传使用 PostgreSQL `COPY` 流式入库，27,901 行 Kaggle CSV 实测约 `9s` 完成。
 - 上传控件改为文件传输完成后自动导入，避免大文件上传后二次点击丢失连接。
+- 上传时同步生成通用分析快照；27,901 行数据的分析 API 从约 50 秒降到约 2 秒，页面完整显示结果约 8 秒。
+- 公开 ModelScope 实测 27,901 行上传约 12 秒，随后分析状态约 10 秒完成并正常展示。
 
 ## 数据库设计
 
@@ -182,6 +186,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_all.ps1
 
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\benchmark_olist.py
+```
+
+为已有上传数据补建分析快照：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\build_generic_snapshots.py
 ```
 
 ## 测试

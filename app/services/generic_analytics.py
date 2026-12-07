@@ -35,8 +35,11 @@ def _measure_column(dataset: GenericDataset, frame: pd.DataFrame) -> tuple[str, 
 def generic_overview(
     db: Session,
     dataset: GenericDataset,
+    frame: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any], dict[str, Any]]:
-    frame = load_generic_frame(db, dataset).drop(columns=["row_id"], errors="ignore")
+    if frame is None:
+        frame = load_generic_frame(db, dataset)
+    frame = frame.drop(columns=["row_id"], errors="ignore").copy()
     measure_key, measure_name = _measure_column(dataset, frame)
     measure = pd.to_numeric(frame[measure_key], errors="coerce")
     date_mapped = _mapped_column(dataset, "date")
@@ -89,6 +92,31 @@ def generic_overview(
     }
     column_frame = pd.DataFrame(dataset.columns_json or [])
     return frame, column_frame, mapping, kpis
+
+
+def build_generic_snapshot(
+    db: Session,
+    dataset: GenericDataset,
+    frame: pd.DataFrame,
+) -> dict[str, Any]:
+    overview_frame, columns, mapping, kpis = generic_overview(
+        db, dataset, frame=frame
+    )
+    trend, trend_summary = generic_trend(dataset, overview_frame)
+    breakdown, dimensions = generic_breakdown(
+        dataset, overview_frame
+    )
+    return json_safe(
+        {
+            "columns": records(columns),
+            "mapping": mapping,
+            "kpis": kpis,
+            "trend": records(trend),
+            "trend_summary": trend_summary,
+            "breakdown": records(breakdown),
+            "dimensions": dimensions,
+        }
+    )
 
 
 def generic_trend(

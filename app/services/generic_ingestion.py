@@ -31,7 +31,7 @@ from app.limits import (
     MAX_ZIP_FILES,
     MAX_ZIP_UNCOMPRESSED_BYTES,
 )
-from app.models import Dataset, GenericDataset
+from app.models import Dataset, GenericDataset, GenericDatasetSnapshot
 from app.services.serialization import json_safe
 
 
@@ -492,6 +492,21 @@ def ingest_generic_upload(
         db.add(dataset)
         db.commit()
         db.refresh(generic)
+        try:
+            from app.services.generic_analytics import (
+                build_generic_snapshot,
+            )
+
+            payload = build_generic_snapshot(db, generic, prepared)
+            db.add(
+                GenericDatasetSnapshot(
+                    dataset_id=generic.id,
+                    payload_json=payload,
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         results.append(generic)
     return results
 

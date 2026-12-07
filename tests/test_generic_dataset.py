@@ -5,7 +5,9 @@ from datetime import datetime, timedelta
 import pandas as pd
 from fastapi.testclient import TestClient
 
+from app.db import SessionLocal
 from app.main import app
+from app.models import GenericDatasetSnapshot
 from app.services.generic_ingestion import infer_mapping, prepare_frame
 
 
@@ -55,6 +57,10 @@ def test_generic_csv_upload_and_analysis() -> None:
         payload = upload.json()
         assert payload["kind"] == "generic"
         dataset_id = payload["datasets"][0]["id"]
+        with SessionLocal() as db:
+            snapshot = db.get(GenericDatasetSnapshot, dataset_id)
+            assert snapshot is not None
+            assert snapshot.payload_json["kpis"]["rows"] == 180
 
         response = client.post(
             "/api/runs",
