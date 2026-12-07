@@ -54,16 +54,20 @@ SEMANTIC_PATTERNS = {
         "sales",
         "gmv",
         "amount",
+        "total",
         "销售额",
         "销售金额",
         "营业额",
+        "交易额",
+        "总额",
+        "合计",
         "收入",
         "金额",
         "price",
         "单价",
     ),
-    "cost": ("cost", "成本", "采购成本"),
-    "profit": ("profit", "利润"),
+    "cost": ("cost", "cogs", "成本", "采购成本"),
+    "profit": ("profit", "grossincome", "利润"),
     "quantity": ("quantity", "qty", "数量", "销量", "件数"),
     "order_id": (
         "orderid",
@@ -74,7 +78,13 @@ SEMANTIC_PATTERNS = {
         "交易编号",
     ),
     "product": ("product", "sku", "item", "商品", "产品"),
-    "category": ("category", "类目", "品类", "分类"),
+    "category": (
+        "category",
+        "productline",
+        "类目",
+        "品类",
+        "分类",
+    ),
     "customer": ("customer", "客户", "用户", "会员"),
     "region": ("region", "province", "city", "state", "地区", "省份", "城市", "区域"),
     "channel": ("channel", "source", "segment", "渠道", "来源"),
@@ -278,17 +288,26 @@ def infer_mapping(profiles: list[dict[str, Any]]) -> dict[str, Any]:
     mapping: dict[str, Any] = {}
     used: set[str] = set()
     for role, patterns in SEMANTIC_PATTERNS.items():
-        for profile in profiles:
-            if profile["key"] in used:
-                continue
-            normalized = _normalized_name(profile["original"])
-            if any(token in normalized for token in patterns):
+        for pattern in patterns:
+            for profile in profiles:
+                if profile["key"] in used:
+                    continue
+                normalized = _normalized_name(profile["original"])
+                if role == "product" and any(
+                    token in normalized
+                    for token in ("productline", "category")
+                ):
+                    continue
+                if pattern not in normalized:
+                    continue
                 mapping[role] = {
                     "column": profile["key"],
                     "original": profile["original"],
                     "confidence": 0.95,
                 }
                 used.add(profile["key"])
+                break
+            if role in mapping:
                 break
 
     dates = [item for item in profiles if item["dtype"] == "datetime"]
@@ -363,17 +382,50 @@ def _create_dynamic_table(
         *[_sql_column(item["key"], item["dtype"]) for item in profiles],
     )
     table.create(bind=engine, checkfirst=False)
-    rows = [
-        {
-            key: _value_for_db(value)
-            for key, value in record.items()
-            if key != "row_id"
-        }
-        for record in prepared.to_dict("records")
-    ]
-    with engine.begin() as connection:
-        if rows:
-            connection.execute(table.insert(), rows)
+    try:
+        with engine.begin() as connection:
+            if connection.dialect.name == "postgresql":
+                columns = [item["key"] for item in profiles]
+                stream = io.StringIO()
+                prepared.loc[:, columns].to_csv(
+                    stream,
+                    index=False,
+                    header=False,
+                    na_rep="",
+                )
+                quoted_table = (
+                    connection.dialect.identifier_preparer.quote(
+                        table_name
+                    )
+                )
+                quoted_columns = ", ".join(
+                    connection.dialect.identifier_preparer.quote(column)
+                    for column in columns
+                )
+                dbapi_connection = (
+                    connection.connection.driver_connection
+                )
+                with dbapi_connection.cursor() as cursor:
+                    copy_sql = (
+                        f"COPY {quoted_table} ({quoted_columns}) "
+                        "FROM STDIN WITH (FORMAT CSV, NULL '')"
+                    )
+                    with cursor.copy(copy_sql) as copy:
+                        copy.write(stream.getvalue())
+            else:
+                rows = [
+                    {
+                        key: _value_for_db(value)
+                        for key, value in record.items()
+                        if key != "row_id"
+                    }
+                    for record in prepared.to_dict("records")
+                ]
+                if rows:
+                    connection.execute(table.insert(), rows)
+    except Exception:
+        table.drop(bind=engine, checkfirst=True)
+        raise
 
 
 def ingest_generic_upload(

@@ -10,6 +10,8 @@
 
 ![ModelScope 完整分析结果](docs/modelscope-result.png)
 
+![上传 Kaggle 商务数据并完成分析](docs/kaggle-business-analysis.png)
+
 ![首页](docs/ui-home.png)
 
 ![经营分析结果](docs/ui-result.png)
@@ -77,6 +79,8 @@ Olist 原始分析需要在订单、订单明细、商品、评价和履约字�
 - 智能洞察：DeepSeek 根据真实指标生成经营结论，不编造不存在的数据。
 - 小型预测模型：长历史自动切换为周度，比较简单基线，使用滚动验证选模并保留独立留出测试。
 - 公网性能：Olist 分析使用带索引的事实表和固定模板快照，完整分析从数分钟降到约 10 秒。
+- 通用数据上传使用 PostgreSQL `COPY` 流式入库，27,901 行 Kaggle CSV 实测约 `9s` 完成。
+- 上传控件改为文件传输完成后自动导入，避免大文件上传后二次点击丢失连接。
 
 ## 数据库设计
 

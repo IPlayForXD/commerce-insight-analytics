@@ -149,6 +149,13 @@ with st.sidebar:
             ): item["id"]
             for item in datasets
         }
+        pending_dataset_label = st.session_state.get(
+            "pending_dataset_label"
+        )
+        if pending_dataset_label:
+            del st.session_state["pending_dataset_label"]
+        if pending_dataset_label in dataset_options:
+            st.session_state["dataset_select"] = pending_dataset_label
         selected_dataset_label = st.selectbox(
             "分析数据集",
             list(dataset_options),
@@ -198,23 +205,27 @@ with st.sidebar:
         uploaded = st.file_uploader(
             "选择 CSV、XLSX 或 ZIP",
             type=["csv", "xlsx", "zip"],
+            key="upload_file",
             help=(
                 "推荐包含日期和销售额字段；标准 Olist ZIP 会自动识别。"
             ),
         )
-        if st.button(
-            "导入数据",
-            width="stretch",
-            key="upload_dataset",
-        ):
-            if uploaded is None:
-                st.warning("请先选择 CSV、XLSX 或 ZIP 文件。")
-            elif uploaded.size > MAX_UPLOAD_BYTES:
-                st.error(
-                    f"文件不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB。"
-                )
-            else:
-                try:
+        st.caption("文件上传完成后会自动开始导入。")
+        if uploaded is not None:
+            upload_fingerprint = f"{uploaded.name}:{uploaded.size}"
+            if (
+                st.session_state.get("last_upload_fingerprint")
+                != upload_fingerprint
+            ):
+                if uploaded.size > MAX_UPLOAD_BYTES:
+                    st.session_state[
+                        "last_upload_fingerprint"
+                    ] = upload_fingerprint
+                    st.error(
+                        "文件不能超过 "
+                        f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB。"
+                    )
+                else:
                     suffix = Path(uploaded.name).suffix.lower()
                     media_type = {
                         ".csv": "text/csv",
@@ -224,28 +235,73 @@ with st.sidebar:
                         ),
                         ".zip": "application/zip",
                     }.get(suffix, "application/octet-stream")
-                    response = httpx.post(
-                        f"{API}/api/datasets/upload",
-                        headers=request_headers(),
-                        files={
-                            "file": (
-                                uploaded.name,
-                                uploaded.getvalue(),
-                                media_type,
+                    with st.status(
+                        "正在解析文件并写入数据库，通常需要 5–30 秒…",
+                        expanded=True,
+                    ) as upload_status:
+                        try:
+                            response = httpx.post(
+                                f"{API}/api/datasets/upload",
+                                headers=request_headers(),
+                                files={
+                                    "file": (
+                                        uploaded.name,
+                                        uploaded.getvalue(),
+                                        media_type,
+                                    )
+                                },
+                                timeout=300,
                             )
-                        },
-                        timeout=300,
-                    )
-                    response.raise_for_status()
-                    imported = response.json()
-                    if imported.get("kind") == "generic":
-                        count = len(imported.get("datasets", []))
-                        st.success(f"导入成功：生成 {count} 个通用数据表。")
-                    else:
-                        st.success("Olist 多表数据导入成功。")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"导入失败：{exc}")
+                            response.raise_for_status()
+                            imported = response.json()
+                            if imported.get("kind") == "generic":
+                                created = imported.get("datasets", [])
+                                count = len(created)
+                                notice = (
+                                    f"导入成功：生成 {count} 个通用数据表。"
+                                )
+                                if created:
+                                    item = created[0]
+                                    st.session_state[
+                                        "pending_dataset_label"
+                                    ] = (
+                                        f"{item['name']} · "
+                                        f"{item['rows']:,} 行 × "
+                                        f"{item['columns']} 列"
+                                    )
+                            else:
+                                notice = "Olist 多表数据导入成功。"
+                                st.session_state[
+                                    "pending_dataset_label"
+                                ] = (
+                                    f"{imported['name']} · "
+                                    f"{imported['orders']:,} 订单"
+                                )
+                            st.session_state[
+                                "last_upload_fingerprint"
+                            ] = upload_fingerprint
+                            st.session_state["upload_notice"] = notice
+                            upload_status.update(
+                                label="导入完成",
+                                state="complete",
+                                expanded=False,
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.session_state[
+                                "last_upload_fingerprint"
+                            ] = upload_fingerprint
+                            upload_status.update(
+                                label="导入失败",
+                                state="error",
+                                expanded=True,
+                            )
+                            st.error(f"导入失败：{exc}")
+        upload_notice = st.session_state.get("upload_notice")
+        if upload_notice:
+            del st.session_state["upload_notice"]
+        if upload_notice:
+            st.success(upload_notice)
 
 st.title("电商经营数据分析与智能洞察")
 st.caption(

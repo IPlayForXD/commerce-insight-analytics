@@ -6,6 +6,24 @@ import pandas as pd
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.generic_ingestion import infer_mapping, prepare_frame
+
+
+def test_business_mapping_prefers_total_revenue_and_product_line() -> None:
+    frame = pd.DataFrame(
+        {
+            "Date": ["2019-01-01", "2019-01-02"],
+            "Unit price": [10.0, 20.0],
+            "Total": [100.0, 220.0],
+            "Product line": ["Food", "Home"],
+            "City": ["Yangon", "Mandalay"],
+        }
+    )
+    _, profiles = prepare_frame(frame)
+    mapping = infer_mapping(profiles)
+    assert mapping["revenue"]["original"] == "Total"
+    assert mapping["category"]["original"] == "Product line"
+    assert mapping["region"]["original"] == "City"
 
 
 def test_generic_csv_upload_and_analysis() -> None:
